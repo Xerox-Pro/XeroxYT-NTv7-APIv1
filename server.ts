@@ -2419,6 +2419,7 @@ async function startServer() {
 
   // コメントセッション・キャッシュ管理
   interface CommentsSession {
+    threads: Map<string, any>;
     videoId: string;
     sort: string;
     currentPage: number;
@@ -2460,7 +2461,7 @@ async function startServer() {
   }
 
   // コメントフォーマットヘルパー関数
-  function parseCommentsList(contents: any[]): any[] {
+  function parseCommentsList(contents: any[], threads?: Map<string, any>): any[] {
     const comments: any[] = [];
     if (!contents || !Array.isArray(contents)) return comments;
 
@@ -2478,7 +2479,9 @@ async function startServer() {
         if (authorAvatar && authorAvatar.startsWith("//")) {
           authorAvatar = "https:" + authorAvatar;
         }
+        if (threads && c.comment_id && item.has_replies) threads.set(c.comment_id, item);
         comments.push({
+          hasReplies: Boolean(item.has_replies && c.comment_id),
           id: c.comment_id || c.id || Math.random().toString(),
           author: c.author?.name || c.author?.text || "匿名ユーザー",
           authorId:
@@ -2502,10 +2505,14 @@ async function startServer() {
     const sort = ((req.query.sort as string) || "top").toLowerCase() === "newest" ? "newest" : "top";
     const page = Math.max(1, parseInt((req.query.page as string) || "1", 10));
 
-    const cacheKey = `comments:v2:20:${videoId}:${sort}:${page}`;
+    const parent = req.query.parent;
+    if (parent !== undefined && (typeof parent !== "string" || !/^[\w.-]{1,160}$/.test(parent))) {
+      return res.status(400).json({error:"コメントIDが無効です。"});
+    }
+    const cacheKey = `comments:v3:20:${videoId}:${sort}:${page}`;
     if(!Number.isSafeInteger(page)||page>200)return res.status(400).json({error:"コメントのページ番号が無効です。"});
     const cached = getFromMemoryCache<any>(cacheKey);
-    if (cached) {
+    if (cached && parent === undefined) {
       res.setHeader("Cache-Control", "public, s-maxage=1800, stale-while-revalidate=86400");
       return res.json(cached);
     }
@@ -2523,6 +2530,28 @@ async function startServer() {
       }
 
       let session = commentsSessions.get(sessionKey);
+
+      if (typeof parent === "string") {
+        let thread = session?.threads.get(parent);
+        if (!thread) {
+          const feed = await youtube.getComments(videoId, sort === "newest" ? "NEWEST_FIRST" : "TOP_COMMENTS");
+          const threads = new Map<string, any>();
+          const parse = (items: any[]) => parseCommentsList(items, threads);
+          const source = {threads, parse, pages:createCommentPages(feed, parse)};
+          await readCommentPage(source.pages, page, source.parse);
+          thread = source.threads.get(parent);
+        }
+        if (!thread) return res.status(404).json({error:"返信元のコメントを取得できませんでした。"});
+        const replyPage = Number(req.query.replyPage ?? 1);
+        if (!Number.isSafeInteger(replyPage) || replyPage < 1 || replyPage > 50) {
+          return res.status(400).json({error:"返信のページ番号が無効です。"});
+        }
+        let replies = thread.replies ? thread : await thread.getReplies();
+        for (let index = 1; index < replyPage && replies.has_continuation; index++) {
+          replies = await replies.getContinuation();
+        }
+        return res.json({comments:parseCommentsList(replies.replies || []), hasMore:replyPage < 50 && Boolean(replies.has_continuation)});
+      }
 
       // キャッシュに該当ページが存在する場合
       if (session && session.pages.has(page)) {
@@ -2543,12 +2572,13 @@ async function startServer() {
         const sortBy = sort === "newest" ? "NEWEST_FIRST" : "TOP_COMMENTS";
         let commentsData = await youtube.getComments(videoId, sortBy);
         
-        session = {videoId,sort,...createCommentPages(commentsData,parseCommentsList),lastAccess:now};
+        const threads = new Map<string, any>();
+        session = {videoId,sort,threads,...createCommentPages(commentsData,items => parseCommentsList(items, threads)),lastAccess:now};
         commentsSessions.set(sessionKey, session);
       }
 
       session.lastAccess = now;
-      const result = await readCommentPage(session,page,parseCommentsList);
+      const result = await readCommentPage(session,page,items => parseCommentsList(items, session.threads));
       const pageComments=result.comments;
 
       if (pageComments.length > 0) {
