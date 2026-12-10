@@ -29,3 +29,12 @@ test('separately authorized Vercel proxy credential respects the origin allowlis
  const invalid=authorizeSource(new Request('https://worker.example/api/search',{headers:{Origin:'https://xeroxyt-ntv7-xerox14.vercel.app',Authorization:'Bearer invalid'}}),env);
  assert.equal(invalid.status,403);
 });
+
+test('Xerox02 proxy credential is accepted only for its production origin',()=>{
+ const productionOrigin='https://xeroxyt-ntv7-henna.vercel.app';
+ const config={...env,ALLOWED_ORIGINS:env.ALLOWED_ORIGINS+','+productionOrigin,XEROX02_PROXY_SHARED_SECRET:'xerox02-test-secret'};
+ const scoped=origin=>request({Origin:origin,Authorization:'Bearer xerox02-test-secret'});
+ assert.equal(authorizeSource(scoped(productionOrigin),config),null);
+ assert.equal(authorizeSource(scoped('https://allowed.example'),config).status,403);
+ assert.equal(authorizeSource(request({Origin:'https://allowed.example',Authorization:'Bearer test-only-secret'}),config),null);
+});
